@@ -40,7 +40,7 @@ Automated end-to-end provisioning of a multi-node Kubernetes cluster on **Proxmo
 ### 1. Clone the repository on your Ubuntu jumpbox
 
 ```bash
-git clone <your-repo-url> auto-K8s-proxmox
+git clone https://github.com/thepianist99/auto-k8s-proxmox.git
 cd auto-K8s-proxmox
 ```
 

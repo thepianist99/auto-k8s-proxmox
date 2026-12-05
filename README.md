@@ -101,3 +101,14 @@ To also delete the Ubuntu Cloud-Init template:
 ```bash
 ./destroy.sh --with-template
 ```
+### 6. Install Skyhook Radar
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/skyhook-io/radar/main/install.sh | bash
+```
+
+then run radar so it can be accessed from any host
+
+```bash
+radar --listen-address=0.0.0.0
+```

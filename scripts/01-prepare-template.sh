@@ -28,19 +28,26 @@ if [[ -n "${existing}" ]]; then
   exit 0
 fi
 
-# 1. Download Ubuntu Cloud Image to Proxmox import storage
-log_info "Downloading ${UBUNTU_IMAGE_FILENAME} to ${PVE_IMPORT_STORAGE} on ${PVE_NODE}..."
-dl_resp=$(pve_api POST "/nodes/${PVE_NODE}/storage/${PVE_IMPORT_STORAGE}/download-url" \
-  --data-urlencode "content=import" \
-  --data-urlencode "filename=${UBUNTU_IMAGE_FILENAME}" \
-  --data-urlencode "url=${UBUNTU_IMAGE_URL}")
+# 1. Download Ubuntu Cloud Image to Proxmox import storage (if not already present)
+existing_img=$(pve_api GET "/nodes/${PVE_NODE}/storage/${PVE_IMPORT_STORAGE}/content?content=import" \
+  | jq -r --arg vol "${PVE_IMPORT_STORAGE}:import/${UBUNTU_IMAGE_FILENAME}" '.data[]? | select(.volid == $vol) | .volid // empty')
 
-dl_upid=$(echo "${dl_resp}" | jq -r '.data // empty')
-if [[ -z "${dl_upid}" ]]; then
-  log_error "Failed to initiate image download: ${dl_resp}"
-  exit 1
+if [[ -n "${existing_img}" ]]; then
+  log_warn "${UBUNTU_IMAGE_FILENAME} already exists in ${PVE_IMPORT_STORAGE} on ${PVE_NODE}. Skipping download."
+else
+  log_info "Downloading ${UBUNTU_IMAGE_FILENAME} to ${PVE_IMPORT_STORAGE} on ${PVE_NODE}..."
+  dl_resp=$(pve_api POST "/nodes/${PVE_NODE}/storage/${PVE_IMPORT_STORAGE}/download-url" \
+    --data-urlencode "content=import" \
+    --data-urlencode "filename=${UBUNTU_IMAGE_FILENAME}" \
+    --data-urlencode "url=${UBUNTU_IMAGE_URL}")
+
+  dl_upid=$(echo "${dl_resp}" | jq -r '.data // empty')
+  if [[ -z "${dl_upid}" ]]; then
+    log_error "Failed to initiate image download: ${dl_resp}"
+    exit 1
+  fi
+  pve_wait_task "${dl_upid}"
 fi
-pve_wait_task "${dl_upid}"
 
 # 2. Create VM and import cloud image disk
 vlan_opt=""

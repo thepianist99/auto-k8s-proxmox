@@ -5,36 +5,58 @@
 # config.env: adds configured control planes and workers that are missing, and
 # (with --prune) drains and removes nodes that are no longer configured, at
 # most one control plane per run. Adding control planes needs a cluster built
-# with CONTROL_PLANE_VIP.
-# Usage: ./scale.sh [--prune] [--dry-run]
+# with CONTROL_PLANE_VIP. With --resize it also drains, resizes and restarts,
+# one at a time, nodes whose cores, memory or disk differ from config.env.
+# Usage: ./scale.sh [--prune] [--resize] [--dry-run]
 # ==============================================================================
 
 set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
-  echo "Usage: $0 [--prune] [--dry-run]" >&2
+  echo "Usage: $0 [--prune] [--resize] [--dry-run]" >&2
   echo "Adds control planes and workers listed in MASTER_NODES / WORKER_NODES but missing from the cluster." >&2
   echo "  --prune    also drain and remove nodes no longer listed (one control plane per run)" >&2
+  echo "  --resize   also resize nodes whose cores, memory or disk differ (drain and restart, one at a time)" >&2
   echo "  --dry-run  print the plan only" >&2
+}
+
+# Proxmox disk size (100G, 2T, 102400M) in whole GiB, or "-" when unreadable.
+size_to_gib() {
+  local n="${1%[GTM]}"
+  if [[ ! "$1" =~ ^[0-9]+[GTM]$ ]]; then
+    echo "-"
+  elif [[ "$1" == *G ]]; then
+    echo "$(( 10#${n} ))"
+  elif [[ "$1" == *T ]]; then
+    echo "$(( 10#${n} * 1024 ))"
+  elif (( 10#${n} % 1024 == 0 )); then
+    echo "$(( 10#${n} / 1024 ))"
+  else
+    echo "-"
+  fi
 }
 
 # Pure planner: no network, no jq, no globals. Each argument holds newline-separated lines:
 #   $1 desired (config.env): "ROLE SPEC"           ROLE is master|worker, SPEC is VMID:HOSTNAME:IP:CORES:MEMORY_MB:DISK_GB
 #   $2 cluster (kubectl):    "ROLE HOSTNAME IP"
-#   $3 Proxmox VMs:          "VMID NAME"
+#   $3 Proxmox VMs:          "VMID NAME CORES MEMORY_MB DISK_GB"   (unknown values are "-")
 # Prints one action per line:
 #   add ROLE SPEC                       (masters before workers)
+#   resize ROLE SPEC CHANGES            (masters before workers; CHANGES like cores:2->4,disk:100->150)
 #   remove ROLE HOSTNAME VMID|- IP
 #   error MESSAGE
 compute_plan() {
   local desired="$1" cluster="$2" pve="$3"
-  local role want spec vmid host ip name bad=false has_master=false masters_out=0 removes=()
-  local -A pve_name=() name_count=() name_vmid=() in_cluster=() in_config=() cfg_vmid=() cfg_ip=()
+  local role want spec vmid host ip name cores mem disk changes bad=false has_master=false masters_out=0 removes=() resizes=()
+  local -A pve_name=() pve_cores=() pve_mem=() pve_disk=() name_count=() name_vmid=() in_cluster=() in_config=() cfg_vmid=() cfg_ip=()
 
-  while read -r vmid name; do
+  while read -r vmid name cores mem disk; do
     [[ -n "${vmid}" ]] || continue
     pve_name[${vmid}]="${name}"
+    pve_cores[${vmid}]="${cores}"
+    pve_mem[${vmid}]="${mem}"
+    pve_disk[${vmid}]="${disk}"
     name_count[${name}]=$(( ${name_count[${name}]:-0} + 1 ))
     name_vmid[${name}]="${vmid}"
   done <<< "${pve}"
@@ -86,9 +108,21 @@ compute_plan() {
   for want in master worker; do
     while read -r role spec; do
       [[ "${role}" == "${want}" ]] || continue
-      IFS=':' read -r vmid host _ <<< "${spec}"
-      [[ -z "${in_cluster[${host}]:-}" ]] || continue
-      if [[ -n "${pve_name[${vmid}]:-}" ]]; then
+      IFS=':' read -r vmid host _ cores mem disk <<< "${spec}"
+      if [[ -n "${in_cluster[${host}]:-}" ]]; then
+        [[ "${pve_name[${vmid}]:-}" == "${host}" ]] || continue
+        changes=""
+        [[ "${pve_cores[${vmid}]}" == - || "${pve_cores[${vmid}]}" == "${cores}" ]] || changes+=",cores:${pve_cores[${vmid}]}->${cores}"
+        [[ "${pve_mem[${vmid}]}" == - || "${pve_mem[${vmid}]}" == "${mem}" ]] || changes+=",memory:${pve_mem[${vmid}]}->${mem}"
+        if [[ "${pve_disk[${vmid}]}" != - && "${pve_disk[${vmid}]}" != "${disk}" ]]; then
+          if [[ "${disk}" -lt "${pve_disk[${vmid}]}" ]]; then
+            echo "error disk of ${host} cannot shrink from ${pve_disk[${vmid}]}G to ${disk}G; Proxmox disks only grow"
+            continue
+          fi
+          changes+=",disk:${pve_disk[${vmid}]}->${disk}"
+        fi
+        [[ -z "${changes}" ]] || resizes+=("resize ${role} ${spec} ${changes#,}")
+      elif [[ -n "${pve_name[${vmid}]:-}" ]]; then
         echo "error VMID ${vmid} for new node ${host} already exists in Proxmox (${pve_name[${vmid}]})"
       else
         echo "add ${role} ${spec}"
@@ -96,14 +130,49 @@ compute_plan() {
     done <<< "${desired}"
   done
 
+  [[ ${#resizes[@]} -eq 0 ]] || printf '%s\n' "${resizes[@]}"
   [[ ${#removes[@]} -eq 0 ]] || printf '%s\n' "${removes[@]}"
 }
 
+# pve_change METHOD ENDPOINT [CURL ARGS...]: a Proxmox API change, waiting for its task if it returns one.
+pve_change() {
+  local resp upid
+  if ! resp=$(pve_api "$@") || echo "${resp}" | jq -e '.errors' >/dev/null 2>&1; then
+    log_error "Proxmox API $1 $2 failed: ${resp:-no response}"
+    return 1
+  fi
+  upid=$(echo "${resp}" | jq -r '.data // empty')
+  [[ -z "${upid}" ]] || pve_wait_task "${upid}"
+}
+
+# restart_node VMID IP HOSTNAME: full stop and start (pending CPU/memory changes apply only then),
+# then waits for SSH and for the node to be Ready. Returns 1 if the node does not come back.
+restart_node() {
+  local vm="/nodes/${PVE_NODE}/qemu/$1" ip="$2" host="$3" i
+  log_info "Restarting ${host} (VM $1)..."
+  pve_change POST "${vm}/status/shutdown" --data-urlencode "forceStop=1" --data-urlencode "timeout=120" || return 1
+  pve_change POST "${vm}/status/start" || return 1
+  log_info "Waiting for SSH on ${host} (${ip})..."
+  for i in {1..60}; do
+    ssh -o StrictHostKeyChecking=no -o ConnectTimeout=3 -o BatchMode=yes "${VM_USER}@${ip}" true </dev/null 2>/dev/null && break
+    [[ "${i}" -lt 60 ]] || { log_error "Timed out waiting for SSH on ${host} (${ip}) after 300s."; return 1; }
+    sleep 5
+  done
+  # The API is down while a single control plane restarts, so retry short waits instead of one long one.
+  log_info "Waiting for ${host} to be Ready..."
+  for i in {1..30}; do
+    kubectl wait --for=condition=Ready "node/${host}" --timeout=30s 2>/dev/null && break
+    [[ "${i}" -lt 30 ]] || { log_error "Timed out waiting for ${host} to be Ready."; return 1; }
+    sleep 10
+  done
+}
+
 main() {
-  local prune=false dry_run=false arg
+  local prune=false resize=false dry_run=false arg
   for arg in "$@"; do
     case "${arg}" in
       --prune) prune=true ;;
+      --resize) resize=true ;;
       --dry-run) dry_run=true ;;
       *) usage; exit 1 ;;
     esac
@@ -123,29 +192,45 @@ main() {
   pve_login
 
   # Gather state: the only place kubectl / Proxmox output is parsed.
-  local desired="" node cluster pve
+  local desired="" node cluster qemu pve="" vmid name cores mem size
+  local -A configured=()
   for node in "${MASTER_NODES[@]}"; do
     desired+="master ${node}"$'\n'
+    configured[${node%%:*}]=1
   done
   for node in "${WORKER_NODES[@]}"; do
     desired+="worker ${node}"$'\n'
+    configured[${node%%:*}]=1
   done
   cluster=$(kubectl get nodes -o json | jq -r '.items[]
     | "\(if (.metadata.labels // {}) | has("node-role.kubernetes.io/control-plane") then "master" else "worker" end) \(.metadata.name) \(first(.status.addresses[]? | select(.type == "InternalIP") | .address) // "-")"')
-  pve=$(pve_api GET "/nodes/${PVE_NODE}/qemu" | jq -r '.data[] | "\(.vmid) \(.name // "-")"')
+  qemu=$(pve_api GET "/nodes/${PVE_NODE}/qemu" | jq -r '.data[] | "\(.vmid) \(.name // "-")"')
+  while read -r vmid name; do
+    [[ -n "${vmid}" ]] || continue
+    cores=- mem=- size=-
+    if [[ -n "${configured[${vmid}]:-}" ]]; then
+      read -r cores mem size < <(pve_api GET "/nodes/${PVE_NODE}/qemu/${vmid}/config" | jq -r '.data
+        | "\(.cores // "-") \(.memory // "-") \((.scsi0 // "" | capture("size=(?<s>[^,]+)").s) // "-")"') || true
+      [[ "${cores}" =~ ^[0-9]+$ ]] || cores=-
+      [[ "${mem}" =~ ^[0-9]+$ ]] || mem=-
+      size=$(size_to_gib "${size}")
+    fi
+    pve+="${vmid} ${name} ${cores} ${mem} ${size}"$'\n'
+  done <<< "${qemu}"
 
-  local plan line has_error=false adds=() removes=()
+  local plan line has_error=false adds=() resizes=() removes=()
   plan=$(compute_plan "${desired}" "${cluster}" "${pve}")
   while read -r line; do
     case "${line}" in
       error\ *) log_error "${line#error }"; has_error=true ;;
       add\ *) adds+=("${line}") ;;
+      resize\ *) resizes+=("${line}") ;;
       remove\ *) removes+=("${line}") ;;
     esac
   done <<< "${plan}"
   [[ "${has_error}" == false ]] || exit 1
 
-  if [[ ${#adds[@]} -eq 0 && ${#removes[@]} -eq 0 ]]; then
+  if [[ ${#adds[@]} -eq 0 && ${#resizes[@]} -eq 0 && ${#removes[@]} -eq 0 ]]; then
     log_ok "Cluster nodes already match config.env. Nothing to do."
     exit 0
   fi
@@ -153,6 +238,13 @@ main() {
   log_info "Plan:"
   for line in "${adds[@]}"; do
     echo "  + ${line}"
+  done
+  for line in "${resizes[@]}"; do
+    if [[ "${resize}" == true ]]; then
+      echo "  ~ ${line}"
+    else
+      echo "  ~ ${line} (needs --resize)"
+    fi
   done
   for line in "${removes[@]}"; do
     if [[ "${prune}" == true ]]; then
@@ -162,6 +254,10 @@ main() {
     fi
   done
   [[ "${prune}" == true ]] || removes=()
+  [[ "${resize}" == true ]] || resizes=()
+  if [[ "${resizes[*]}" == *"resize master "* && $(grep -c '^master ' <<< "${cluster}" || true) -eq 1 ]]; then
+    log_warn "The cluster has a single control plane: the Kubernetes API is unavailable while it restarts."
+  fi
 
   local control_planes
   control_planes=$(grep -c '^master ' <<< "${cluster}" || true)
@@ -179,8 +275,8 @@ main() {
     log_info "Dry run: nothing changed."
     exit 0
   fi
-  if [[ ${#adds[@]} -eq 0 && ${#removes[@]} -eq 0 ]]; then
-    log_warn "Nothing to run without --prune."
+  if [[ ${#adds[@]} -eq 0 && ${#resizes[@]} -eq 0 && ${#removes[@]} -eq 0 ]]; then
+    log_warn "Nothing to run without --prune or --resize."
     exit 0
   fi
 
@@ -267,7 +363,37 @@ main() {
     kubectl wait --for=condition=Ready "${new_nodes[@]}" --timeout=300s
   fi
 
-  local failed=false
+  # Resizes one node at a time, control planes first (plan order).
+  local failed=false spec changes params vm
+  for line in "${resizes[@]}"; do
+    read -r _ _ spec changes <<< "${line}"
+    parse_node_spec "${spec}"
+    vm="/nodes/${PVE_NODE}/qemu/${NODE_VMID}"
+    log_info "Resizing ${NODE_HOSTNAME} (${changes}); draining it..."
+    if ! kubectl drain "${NODE_HOSTNAME}" --ignore-daemonsets --delete-emptydir-data --timeout=300s; then
+      log_error "Drain of ${NODE_HOSTNAME} failed; it was not resized and is left cordoned (kubectl uncordon ${NODE_HOSTNAME} to put it back in service)."
+      failed=true
+      continue
+    fi
+    params=()
+    [[ "${changes}" != *cores:* ]] || params+=(--data-urlencode "cores=${NODE_CORES}")
+    [[ "${changes}" != *memory:* ]] || params+=(--data-urlencode "memory=${NODE_MEM}")
+    if ! { [[ ${#params[@]} -eq 0 ]] || pve_change PUT "${vm}/config" "${params[@]}"; } \
+      || ! { [[ "${changes}" != *disk:* ]] || pve_change PUT "${vm}/resize" --data-urlencode "disk=scsi0" --data-urlencode "size=${NODE_DISK}G"; }; then
+      log_error "Proxmox refused the new size of ${NODE_HOSTNAME}; it was not restarted and is left cordoned (kubectl uncordon ${NODE_HOSTNAME} to put it back in service)."
+      failed=true
+      continue
+    fi
+    if ! restart_node "${NODE_VMID}" "${NODE_IP}" "${NODE_HOSTNAME}"; then
+      log_error "${NODE_HOSTNAME} did not come back; check VM ${NODE_VMID} in Proxmox. Stopping here: no further nodes are resized and none are removed."
+      failed=true
+      removes=()
+      break
+    fi
+    kubectl uncordon "${NODE_HOSTNAME}"
+    log_ok "Resized ${NODE_HOSTNAME}."
+  done
+
   for line in "${removes[@]}"; do
     read -r _ role host vmid ip <<< "${line}"
     log_info "Draining ${host}..."
@@ -303,7 +429,7 @@ main() {
 
   kubectl get nodes -o wide
   if [[ "${failed}" == true ]]; then
-    log_error "Some nodes could not be removed; see above."
+    log_error "Some nodes could not be resized or removed; see above."
     exit 1
   fi
   log_ok "Scaling complete."

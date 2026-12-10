@@ -20,7 +20,7 @@ Automated end-to-end provisioning of a multi-node Kubernetes cluster on **Proxmo
 ├── setup-jumpbox.sh            # Prepares the Ubuntu jumpbox with required tools & completion
 ├── deploy.sh                   # Runs the full end-to-end deployment (scripts 01–05)
 ├── destroy.sh                  # Stops and deletes the Kubernetes VMs (optional --with-template)
-├── scale.sh                    # Adds/removes nodes to match MASTER_NODES / WORKER_NODES (--dry-run, --prune)
+├── scale.sh                    # Adds/removes/resizes nodes to match MASTER_NODES / WORKER_NODES (--dry-run, --prune, --resize)
 ├── lib/
 │   └── proxmox_api.sh          # Proxmox VE API helper functions and logging
 ├── scripts/
@@ -129,6 +129,16 @@ To also delete the Ubuntu Cloud-Init template:
 - **Use an odd number** (1, 3, 5): etcd needs a majority, so 4 control planes tolerate no more failures than 3. `scale.sh` warns when the result is even.
 - **Remove one per run:** delete it from `MASTER_NODES` and run `./scale.sh --prune`. The node is drained, `kubeadm reset` runs on it over SSH (which removes its etcd member), then it is deleted like a worker.
 - **Unreachable control plane:** if `kubeadm reset` cannot run, the node and its VM are left in place. Remove its etcd member by hand from a surviving control plane (`etcdctl member list`, then `etcdctl member remove <id>`), then delete the node (`kubectl delete node <name>`) and its VM by hand.
+
+### Resizing nodes
+
+Edit the cores, memory or disk in a node's spec in `MASTER_NODES` / `WORKER_NODES` and run `./scale.sh --resize`.
+
+- Nodes are resized one at a time, control planes first: drained, resized in Proxmox, stopped and started (cloud-init grows the root filesystem at boot), then uncordoned once `Ready`. Resizes run after additions and before removals.
+- Disks only grow; a smaller disk in `config.env` is an error.
+- With a single control plane the Kubernetes API is down while that node restarts.
+- If a node does not come back, `scale.sh` stops there: no further nodes are resized and none are removed.
+- Without `--resize`, pending resizes are listed as `(needs --resize)`; `--dry-run` shows them too.
 
 ### 6. Install Skyhook Radar
 

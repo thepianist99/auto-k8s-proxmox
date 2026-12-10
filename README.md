@@ -4,7 +4,8 @@ Automated end-to-end provisioning of a multi-node Kubernetes cluster on **Proxmo
 
 ## Architecture
 
-- **1 Control Plane + 2 Worker Nodes** (configurable in `config.env`)
+- **1 Control Plane + 2 Worker Nodes** by default (configurable in `config.env`)
+- **Highly available control plane (optional):** several control planes with stacked etcd behind a [kube-vip](https://kube-vip.io) virtual IP (`CONTROL_PLANE_VIP`)
 - **Base OS:** Ubuntu 26.04 LTS (`resolute`) Cloud-Init template
 - **Container Runtime:** CRI-O (automatically selects the latest available stable repo)
 - **Kubernetes:** `v1.37.2` via `kubeadm` / `kubelet` / `kubectl`
@@ -19,14 +20,14 @@ Automated end-to-end provisioning of a multi-node Kubernetes cluster on **Proxmo
 ├── setup-jumpbox.sh            # Prepares the Ubuntu jumpbox with required tools & completion
 ├── deploy.sh                   # Runs the full end-to-end deployment (scripts 01–05)
 ├── destroy.sh                  # Stops and deletes the Kubernetes VMs (optional --with-template)
-├── scale.sh                    # Adds/removes worker nodes to match WORKER_NODES (--dry-run, --prune)
+├── scale.sh                    # Adds/removes nodes to match MASTER_NODES / WORKER_NODES (--dry-run, --prune)
 ├── lib/
 │   └── proxmox_api.sh          # Proxmox VE API helper functions and logging
 ├── scripts/
 │   ├── 01-prepare-template.sh  # Syncs Proxmox NTP/TZ & creates Ubuntu Cloud-Init template
 │   ├── 02-provision-vms.sh     # Clones template, configures Cloud-Init, resizes disks, boots VMs
 │   ├── 03-install-k8s-prereqs.sh # Configures NTP, kernel modules, CRI-O, kubeadm/kubelet/kubectl
-│   ├── 04-init-cluster.sh      # Initializes control plane, joins workers, fetches kubeconfig
+│   ├── 04-init-cluster.sh      # Initializes control plane, joins other control planes and workers, fetches kubeconfig
 │   └── 05-install-addons.sh    # Installs Cilium CNI and Metrics Server via Helm
 └── tests/
     └── plan_test.sh            # Unit tests for the scale.sh planner (bash tests/plan_test.sh)
@@ -67,7 +68,8 @@ cp config.env.example config.env
 Edit `config.env` and set your environment values:
 - **Proxmox:** `PVE_HOST`, `PVE_NODE`, `PVE_USER`, `PVE_PASSWORD`, `PVE_STORAGE`, `PVE_IMPORT_STORAGE`, `PVE_BRIDGE`
 - **Networking:** `GATEWAY`, `NETMASK_CIDR`, `DNS_SERVERS` (space-separated, e.g. `"1.1.1.1 8.8.8.8"`), `TIMEZONE`
-- **Nodes:** `MASTER_NODE`, `WORKER_NODES`
+- **Nodes:** `MASTER_NODES` (the first entry runs `kubeadm init`), `WORKER_NODES`
+- **Control-plane virtual IP:** `CONTROL_PLANE_VIP`, a free IP on the node subnet outside DHCP, and `KUBE_VIP_VERSION`. Required for more than one control plane and must be set **before the first deploy**; it cannot be added to a running cluster. Leave it empty for a single control plane without a virtual IP. An older `config.env` with `MASTER_NODE="..."` still works as a single control plane.
 
 > **Note:** Do not commit your real `PVE_PASSWORD` in `config.env` to Git.
 
@@ -81,7 +83,7 @@ What `./deploy.sh` does:
 1. Downloads the Ubuntu cloud image and creates the Proxmox VM template (skipped if `TEMPLATE_VMID` already exists).
 2. Deletes any existing VMs with the configured node VMIDs (and cleans stale `~/.ssh/known_hosts` entries), clones the template, applies Cloud-Init, reboots, and waits for SSH.
 3. Syncs timezone/NTP and installs CRI-O, `kubelet`, `kubeadm`, and `kubectl` on all nodes.
-4. Initializes the Kubernetes control plane, copies `kubeconfig` to `~/.kube/config` on the jumpbox, and joins the worker nodes.
+4. Initializes the Kubernetes control plane (with kube-vip when `CONTROL_PLANE_VIP` is set), copies `kubeconfig` to `~/.kube/config` on the jumpbox, joins the other control planes, then the worker nodes.
 5. Installs Cilium CNI and Metrics Server, then waits for all nodes to become `Ready`.
 
 ### 5. Verify the cluster
@@ -105,22 +107,28 @@ To also delete the Ubuntu Cloud-Init template:
 ./destroy.sh --with-template
 ```
 
-## Scaling workers
+## Scaling
 
-`config.env` is the desired state. To add or remove workers after the first deploy, edit `WORKER_NODES` and run:
+`config.env` is the desired state. To add or remove nodes after the first deploy, edit `MASTER_NODES` / `WORKER_NODES` and run:
 
 ```bash
 ./scale.sh --dry-run   # show the plan only
-./scale.sh             # add missing workers
-./scale.sh --prune     # also drain and remove workers no longer in WORKER_NODES
+./scale.sh             # add missing nodes
+./scale.sh --prune     # also drain and remove nodes no longer in config.env
 ```
 
-- New workers are provisioned, prepared and joined, then `scale.sh` waits for them to be `Ready`. Additions run before removals.
-- Without `--prune`, workers missing from `config.env` are only listed as `(needs --prune)`.
+- New nodes are provisioned, prepared and joined (control planes before workers), then `scale.sh` waits for them to be `Ready`. Additions run before removals.
+- Without `--prune`, nodes missing from `config.env` are only listed as `(needs --prune)`.
 - Removal drains the node, deletes it from Kubernetes, then deletes the Proxmox VM whose name equals the hostname. If no single VM matches, the VM is left for you to delete by hand. A node that fails to drain is left in place.
 - Confirmation: additions ask `Proceed? [y/N]`; when removals will run you must type the exact names of the nodes being removed.
 - If a new node's VMID already exists in Proxmox, `scale.sh` refuses and stops; it never deletes an existing VM to make room.
-- The control plane is not changed by `scale.sh`.
+
+### Control planes
+
+- **Add one:** append it to `MASTER_NODES` and run `./scale.sh`. This needs `CONTROL_PLANE_VIP`, and the cluster must have been deployed with it. A cluster built without a virtual IP cannot get more control planes: rebuild it (`./destroy.sh`, set `CONTROL_PLANE_VIP`, `./deploy.sh`). Worker scaling works either way.
+- **Use an odd number** (1, 3, 5): etcd needs a majority, so 4 control planes tolerate no more failures than 3. `scale.sh` warns when the result is even.
+- **Remove one per run:** delete it from `MASTER_NODES` and run `./scale.sh --prune`. The node is drained, `kubeadm reset` runs on it over SSH (which removes its etcd member), then it is deleted like a worker.
+- **Unreachable control plane:** if `kubeadm reset` cannot run, the node and its VM are left in place. Remove its etcd member by hand from a surviving control plane (`etcdctl member list`, then `etcdctl member remove <id>`), then delete the node (`kubectl delete node <name>`) and its VM by hand.
 
 ### 6. Install Skyhook Radar
 

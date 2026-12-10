@@ -8,6 +8,11 @@ set -euo pipefail
 PVE_TICKET=""
 PVE_CSRF_TOKEN=""
 
+# Compatibility: config.env files written before MASTER_NODES set a single MASTER_NODE.
+if ! declare -p MASTER_NODES &>/dev/null && [[ -n "${MASTER_NODE:-}" ]]; then
+  MASTER_NODES=("${MASTER_NODE}")
+fi
+
 log_info()  { echo -e "\033[1;34m[INFO]\033[0m  $*"; }
 log_ok()    { echo -e "\033[1;32m[OK]\033[0m    $*"; }
 log_warn()  { echo -e "\033[1;33m[WARN]\033[0m  $*"; }

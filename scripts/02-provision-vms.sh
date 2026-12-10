@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # 02-provision-vms.sh
-# Clones the Ubuntu template for the given node specs (default: master + all
+# Clones the Ubuntu template for the given node specs (default: all masters + all
 # workers), configures Cloud-Init, resizes disks, and boots the VMs via the
 # Proxmox VE API. With NO_RECREATE=1 an existing VMID is an error, not deleted.
 # ==============================================================================
@@ -16,7 +16,7 @@ source "${ROOT_DIR}/lib/proxmox_api.sh"
 if [[ $# -gt 0 ]]; then
   NODES=("$@")
 else
-  NODES=("${MASTER_NODE}" "${WORKER_NODES[@]}")
+  NODES=("${MASTER_NODES[@]}" "${WORKER_NODES[@]}")
 fi
 
 if [[ ! -f "${VM_SSH_PUBKEY_PATH}" ]]; then

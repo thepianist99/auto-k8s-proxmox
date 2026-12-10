@@ -2,7 +2,7 @@
 # ==============================================================================
 # 03-install-k8s-prereqs.sh
 # Configures OS prerequisites, installs CRI-O, and installs kubeadm/kubelet/kubectl
-# on the given node specs (default: master + all workers).
+# on the given node specs (default: all masters + all workers).
 # ==============================================================================
 
 set -euo pipefail
@@ -16,7 +16,7 @@ source "${ROOT_DIR}/lib/proxmox_api.sh"
 if [[ $# -gt 0 ]]; then
   NODES=("$@")
 else
-  NODES=("${MASTER_NODE}" "${WORKER_NODES[@]}")
+  NODES=("${MASTER_NODES[@]}" "${WORKER_NODES[@]}")
 fi
 
 install_node_prereqs() {

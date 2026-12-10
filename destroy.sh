@@ -23,8 +23,10 @@ for worker in "${WORKER_NODES[@]}"; do
   delete_vm "${NODE_VMID}" "${NODE_HOSTNAME}"
 done
 
-parse_node_spec "${MASTER_NODE}"
-delete_vm "${NODE_VMID}" "${NODE_HOSTNAME}"
+for master in "${MASTER_NODES[@]}"; do
+  parse_node_spec "${master}"
+  delete_vm "${NODE_VMID}" "${NODE_HOSTNAME}"
+done
 
 if [[ "${WITH_TEMPLATE}" == "true" ]]; then
   delete_vm "${TEMPLATE_VMID}" "${TEMPLATE_NAME}"

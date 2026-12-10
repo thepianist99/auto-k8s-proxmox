@@ -17,6 +17,11 @@ for cmd in curl jq ssh scp helm kubectl; do
   fi
 done
 
+if [[ ${#MASTER_NODES[@]} -gt 1 && -z "${CONTROL_PLANE_VIP:-}" ]]; then
+  log_error "MASTER_NODES lists ${#MASTER_NODES[@]} control planes but CONTROL_PLANE_VIP is empty. Set a free IP for the API virtual IP in config.env."
+  exit 1
+fi
+
 log_info "Starting Kubernetes ${K8S_VERSION} cluster deployment on Proxmox (${PVE_NODE})..."
 
 bash "${ROOT_DIR}/scripts/01-prepare-template.sh"

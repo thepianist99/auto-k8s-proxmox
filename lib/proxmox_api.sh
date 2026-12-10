@@ -8,6 +8,11 @@ set -euo pipefail
 PVE_TICKET=""
 PVE_CSRF_TOKEN=""
 
+# Compatibility: config.env files written before MASTER_NODES set a single MASTER_NODE.
+if ! declare -p MASTER_NODES &>/dev/null && [[ -n "${MASTER_NODE:-}" ]]; then
+  MASTER_NODES=("${MASTER_NODE}")
+fi
+
 log_info()  { echo -e "\033[1;34m[INFO]\033[0m  $*"; }
 log_ok()    { echo -e "\033[1;32m[OK]\033[0m    $*"; }
 log_warn()  { echo -e "\033[1;33m[WARN]\033[0m  $*"; }
@@ -91,4 +96,39 @@ pve_wait_task() {
 parse_node_spec() {
   local spec="$1"
   IFS=':' read -r NODE_VMID NODE_HOSTNAME NODE_IP NODE_CORES NODE_MEM NODE_DISK <<< "${spec}"
+}
+
+# Stop (if running) and delete a VM with its disks. Missing VMs are skipped.
+delete_vm() {
+  local vmid="$1"
+  local label="$2"
+
+  local status_resp
+  status_resp=$(pve_api GET "/nodes/${PVE_NODE}/qemu/${vmid}/status/current" || true)
+  local status
+  status=$(echo "${status_resp}" | jq -r '.data.status // empty')
+
+  if [[ -z "${status}" ]]; then
+    log_warn "VM ${vmid} (${label}) does not exist. Skipping."
+    return 0
+  fi
+
+  if [[ "${status}" == "running" ]]; then
+    log_info "Stopping VM ${vmid} (${label})..."
+    local stop_resp stop_upid
+    stop_resp=$(pve_api POST "/nodes/${PVE_NODE}/qemu/${vmid}/status/stop")
+    stop_upid=$(echo "${stop_resp}" | jq -r '.data // empty')
+    if [[ -n "${stop_upid}" && "${stop_upid}" != "null" ]]; then
+      pve_wait_task "${stop_upid}"
+    fi
+  fi
+
+  log_info "Deleting VM ${vmid} (${label})..."
+  local del_resp del_upid
+  del_resp=$(pve_api DELETE "/nodes/${PVE_NODE}/qemu/${vmid}?purge=1&destroy-unreferenced-disks=1")
+  del_upid=$(echo "${del_resp}" | jq -r '.data // empty')
+  if [[ -n "${del_upid}" && "${del_upid}" != "null" ]]; then
+    pve_wait_task "${del_upid}"
+  fi
+  log_ok "Deleted VM ${vmid} (${label})."
 }

@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # 02-provision-vms.sh
-# Clones the Ubuntu template for 1 Master + 2 Workers, configures Cloud-Init,
-# resizes disks, and boots all VMs via Proxmox VE API.
+# Clones the Ubuntu template for the given node specs (default: all masters + all
+# workers), configures Cloud-Init, resizes disks, and boots the VMs via the
+# Proxmox VE API. With NO_RECREATE=1 an existing VMID is an error, not deleted.
 # ==============================================================================
 
 set -euo pipefail
@@ -11,6 +12,12 @@ ROOT_DIR="$(dirname "${SCRIPT_DIR}")"
 
 source "${ROOT_DIR}/config.env"
 source "${ROOT_DIR}/lib/proxmox_api.sh"
+
+if [[ $# -gt 0 ]]; then
+  NODES=("$@")
+else
+  NODES=("${MASTER_NODES[@]}" "${WORKER_NODES[@]}")
+fi
 
 if [[ ! -f "${VM_SSH_PUBKEY_PATH}" ]]; then
   log_error "SSH public key not found at ${VM_SSH_PUBKEY_PATH}. Generate one with 'ssh-keygen -t rsa -b 4096' or update VM_SSH_PUBKEY_PATH in config.env."
@@ -28,6 +35,10 @@ provision_vm() {
 
   local existing
   existing=$(pve_api GET "/nodes/${PVE_NODE}/qemu/${NODE_VMID}/status/current" | jq -r '.data.vmid // empty')
+  if [[ -n "${existing}" && "${NO_RECREATE:-}" == "1" ]]; then
+    log_error "VM ${NODE_VMID} already exists; refusing to delete it for new node ${NODE_HOSTNAME}."
+    exit 1
+  fi
   if [[ -n "${existing}" ]]; then
     log_warn "VM ${NODE_VMID} (${NODE_HOSTNAME}) already exists. Deleting and recreating..."
     local cur_status
@@ -114,9 +125,8 @@ provision_vm() {
   fi
 }
 
-provision_vm "${MASTER_NODE}"
-for worker in "${WORKER_NODES[@]}"; do
-  provision_vm "${worker}"
+for node in "${NODES[@]}"; do
+  provision_vm "${node}"
 done
 
 # Wait for SSH on all nodes
@@ -142,11 +152,9 @@ wait_for_ssh() {
   log_ok "SSH is ready on ${host} (${ip})."
 }
 
-parse_node_spec "${MASTER_NODE}"
-wait_for_ssh "${NODE_IP}" "${NODE_HOSTNAME}"
-for worker in "${WORKER_NODES[@]}"; do
-  parse_node_spec "${worker}"
+for node in "${NODES[@]}"; do
+  parse_node_spec "${node}"
   wait_for_ssh "${NODE_IP}" "${NODE_HOSTNAME}"
 done
 
-log_ok "All 3 Kubernetes VMs are provisioned and reachable via SSH."
+log_ok "All ${#NODES[@]} Kubernetes VMs are provisioned and reachable via SSH."

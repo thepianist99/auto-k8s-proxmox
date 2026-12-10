@@ -2,7 +2,7 @@
 # ==============================================================================
 # 03-install-k8s-prereqs.sh
 # Configures OS prerequisites, installs CRI-O, and installs kubeadm/kubelet/kubectl
-# on all cluster nodes.
+# on the given node specs (default: all masters + all workers).
 # ==============================================================================
 
 set -euo pipefail
@@ -13,6 +13,12 @@ ROOT_DIR="$(dirname "${SCRIPT_DIR}")"
 source "${ROOT_DIR}/config.env"
 source "${ROOT_DIR}/lib/proxmox_api.sh"
 
+if [[ $# -gt 0 ]]; then
+  NODES=("$@")
+else
+  NODES=("${MASTER_NODES[@]}" "${WORKER_NODES[@]}")
+fi
+
 install_node_prereqs() {
   local spec="$1"
   parse_node_spec "${spec}"
@@ -20,7 +26,7 @@ install_node_prereqs() {
   log_info "Installing CRI-O ${CRIO_VERSION} and Kubernetes ${K8S_VERSION} on ${NODE_HOSTNAME} (${NODE_IP})..."
 
   ssh -o StrictHostKeyChecking=no "${VM_USER}@${NODE_IP}" \
-    "K8S_VERSION='${K8S_VERSION}' K8S_MINOR='${K8S_MINOR}' CRIO_VERSION='${CRIO_VERSION}' bash -s" <<'EOF'
+    "K8S_VERSION='${K8S_VERSION}' K8S_MINOR='${K8S_MINOR}' CRIO_VERSION='${CRIO_VERSION}' TIMEZONE='${TIMEZONE:-}' bash -s" <<'EOF'
 set -euo pipefail
 trap 'echo "[REMOTE ERROR] Failed at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
 
@@ -106,9 +112,8 @@ EOF
   log_ok "Prerequisites installed on ${NODE_HOSTNAME} (${NODE_IP})."
 }
 
-install_node_prereqs "${MASTER_NODE}"
-for worker in "${WORKER_NODES[@]}"; do
-  install_node_prereqs "${worker}"
+for node in "${NODES[@]}"; do
+  install_node_prereqs "${node}"
 done
 
 log_ok "All nodes are configured with CRI-O ${CRIO_VERSION} and Kubernetes ${K8S_VERSION}."

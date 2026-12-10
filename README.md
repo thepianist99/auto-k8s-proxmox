@@ -19,14 +19,17 @@ Automated end-to-end provisioning of a multi-node Kubernetes cluster on **Proxmo
 ├── setup-jumpbox.sh            # Prepares the Ubuntu jumpbox with required tools & completion
 ├── deploy.sh                   # Runs the full end-to-end deployment (scripts 01–05)
 ├── destroy.sh                  # Stops and deletes the Kubernetes VMs (optional --with-template)
+├── scale.sh                    # Adds/removes worker nodes to match WORKER_NODES (--dry-run, --prune)
 ├── lib/
 │   └── proxmox_api.sh          # Proxmox VE API helper functions and logging
-└── scripts/
-    ├── 01-prepare-template.sh  # Syncs Proxmox NTP/TZ & creates Ubuntu Cloud-Init template
-    ├── 02-provision-vms.sh     # Clones template, configures Cloud-Init, resizes disks, boots VMs
-    ├── 03-install-k8s-prereqs.sh # Configures NTP, kernel modules, CRI-O, kubeadm/kubelet/kubectl
-    ├── 04-init-cluster.sh      # Initializes control plane, joins workers, fetches kubeconfig
-    └── 05-install-addons.sh    # Installs Cilium CNI and Metrics Server via Helm
+├── scripts/
+│   ├── 01-prepare-template.sh  # Syncs Proxmox NTP/TZ & creates Ubuntu Cloud-Init template
+│   ├── 02-provision-vms.sh     # Clones template, configures Cloud-Init, resizes disks, boots VMs
+│   ├── 03-install-k8s-prereqs.sh # Configures NTP, kernel modules, CRI-O, kubeadm/kubelet/kubectl
+│   ├── 04-init-cluster.sh      # Initializes control plane, joins workers, fetches kubeconfig
+│   └── 05-install-addons.sh    # Installs Cilium CNI and Metrics Server via Helm
+└── tests/
+    └── plan_test.sh            # Unit tests for the scale.sh planner (bash tests/plan_test.sh)
 ```
 
 ## Prerequisites
@@ -101,6 +104,24 @@ To also delete the Ubuntu Cloud-Init template:
 ```bash
 ./destroy.sh --with-template
 ```
+
+## Scaling workers
+
+`config.env` is the desired state. To add or remove workers after the first deploy, edit `WORKER_NODES` and run:
+
+```bash
+./scale.sh --dry-run   # show the plan only
+./scale.sh             # add missing workers
+./scale.sh --prune     # also drain and remove workers no longer in WORKER_NODES
+```
+
+- New workers are provisioned, prepared and joined, then `scale.sh` waits for them to be `Ready`. Additions run before removals.
+- Without `--prune`, workers missing from `config.env` are only listed as `(needs --prune)`.
+- Removal drains the node, deletes it from Kubernetes, then deletes the Proxmox VM whose name equals the hostname. If no single VM matches, the VM is left for you to delete by hand. A node that fails to drain is left in place.
+- Confirmation: additions ask `Proceed? [y/N]`; when removals will run you must type the exact names of the nodes being removed.
+- If a new node's VMID already exists in Proxmox, `scale.sh` refuses and stops; it never deletes an existing VM to make room.
+- The control plane is not changed by `scale.sh`.
+
 ### 6. Install Skyhook Radar
 
 ```bash
